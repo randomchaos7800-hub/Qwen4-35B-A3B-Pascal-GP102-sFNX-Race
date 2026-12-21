@@ -20,6 +20,7 @@ Specifically engineered for the **Pascal `GP102`** silicon (`sm_61`, native INT8
 - **Quadro P6000 (`24 GB` GDDR5X)** — Hardware-verified `2× P6000` (`48 GB`) at **`160.0–209.2 tok/s`** (`100%` pure `Q8_0` + `DFlash2` + `131K` context).
 - **Tesla P40 (`24 GB` GDDR5)** — Same `24 GB` VRAM capacity (`2×` = `48 GB`, `4×` = `96 GB`); runs pure `Q8_0` + `DFlash2` + `131K–262K` context identically.
 - **GTX 1080 Ti (`11 GB` GDDR5X, `484 GB/s`) / Titan Xp (`12 GB` GDDR5X, `548 GB/s`)** — Run pure `Q8_0` across **`4×` (`44–48 GB`, `FNX_NCARD=4`)** or **`8×` (`88–96 GB`, `FNX_NCARD=8`)** cards, or run **Pascal `Q4_K` routed experts (`dn_q4k_launch` + `gu_q4k_launch`) + `FNX_ARENA=1` dynamic `ExpertCache` + `DFlash2 K=7`** on **`2×` GTX 1080 Ti (`11 GB`)** — **physically VRAM-balloon verified at `9,224 / 9,222 MiB/card` (`32K` ctx, `1,791 / 1,857 MiB` headroom) at `148.3–156.1 tok/s` (`fnx_run`) and `114.1 tok/s` live HTTP (`serve/sfnx-qwen4-35b-q4k-dflash2-2x1080ti.json`)**.
+- **Hardware-verified on real 2x GTX 1080 Ti (GeForce, `11 GB`):** a 2026-12-13 run on real GeForce silicon at commit `8aa76ea`. Numbers, the build command, and the `256 MiB` BAR1 note are in [that section](#hardware-verified-on-real-2x-gtx-1080-ti-geforce-11-gb).
 - **Multi-GPU Tensor Parallelism (`FNX_NCARD`):**
   - `FNX_MODEL=qwen4_35b`: **`2`, `4`, or `8` GPUs** (compile-time verified in `src/card_split.hpp`; `2` hardware-verified on Dual P6000).
   - `FNX_MODEL=27b`: **`2`, `3`, or `4` GPUs**.
@@ -123,6 +124,34 @@ With all 4 models active simultaneously (`8.68s` total 4-way completion, `EDAC C
 > - In Test 5 (`9,224 / 9,222 MiB` used out of `11,264 MiB`), each GTX 1080 Ti retains **`~2,040 MiB` (`~2.0 GiB`)** total unallocated VRAM (**`1,791 / 1,857 MiB`** free even inside the stricter `11,049 MiB` balloon cap).
 > - `serve/sfnx-qwen4-35b-q4k-dflash2-2x1080ti.json` ships with **`"FNX_GPU1_RESERVE_MIB": "1024"`** (`>= 1 GiB` guaranteed reserve for OS/display/desktop tools; `512 MiB` minimum).
 > - To free even more VRAM per card (`~2.5–3.0 GiB+`) for concurrent desktop apps or background tools without re-quantizing or sacrificing `Q4_K` quality, raise `"FNX_EXPERT_RAM_GIB"` from `"3"` to `"4"` or `"5"` — each extra `+1 GiB` shifted to host-RAM `ExpertCache` frees **`~512 MiB` per GPU**.
+
+### Hardware-verified on real 2x GTX 1080 Ti (GeForce, 11 GB)
+
+Measured 2026-12-13 on two EVGA GTX 1080 Ti cards (real GeForce silicon, `11 GB`). The log prints `28 SMs` on each card. Host: PCIe 3.0 x8/x8, ASUS PRIME Z390-A, i7-9700K. Driver: open `nvidia_rs` (nvdriver) plus NVIDIA userspace `580.178.04`. Toolchain: CUDA `12.9`, `g++-14`. Built commit `8aa76ea` (`8aa76ea8a2fa9b880ab8c670d86130b2919e5b21`). No `Q4_K` file was published at that commit, so the run used a requant of the published `Q8_0`: routed experts to `Q4_K`, everything else copied, `6.17` BPW, `43.5 GB`. Receipts: [randomchaos7800-hub/inference-research `sfnx-20261213`](https://github.com/randomchaos7800-hub/inference-research/tree/master/gtx1080ti-nvdriver/sfnx-20261213).
+
+Build:
+
+```bash
+ARCH=61 FNX_MODEL=qwen4_35b FNX_NCARD=2
+```
+
+Run under nvdriver's namespace launcher with `prlimit --memlock=unlimited`, and with `FNX_SKIP_BAR1_CHECK=1` (env recorded in the receipt's `qwen4-sfnx-logs/fnxenv.sh`: `FNX_ARENA=1`, `FNX_EXPERT_RAM_GIB=3`, `FNX_DF2_PCUM=0.50`, and the reserves in that file):
+
+```bash
+bin/fnx_run <Q4_K gguf> dflash2 <DFlash2 Q8_0 gguf> ref/<prompt>.bin 512 <K>
+```
+
+`K=7` is `DFlash2`. `K=0` is plain decode. The logged `code1` command was `bin/fnx_run .../Qwen4-35B-A3B-Uncensored-Q4_K-Z420-00001-of-00002.gguf dflash2 .../Qwen4-35B-A3B-Dflash2-Q8_0.gguf ref/code1.bin 512 7`. `edit1` and `prose1` used the same form. `K=0` used `512 0`.
+
+| Measurement | Result |
+| :--- | :--- |
+| Story decode, temperature 0, 300 tokens (three runs) | **`101.6 / 114.0 / 115.6 tok/s`** |
+| `fnx_run` `DFlash2 K=7`, `code1` / `edit1` / `prose1` | **`139.9 / 202.4 / 117.7 tok/s`** |
+| `fnx_run` plain decode `K=0`, `prose1` / `code1` | **`99.1 / 94.8 tok/s`** |
+| Prefill, 3407 tokens (two runs) | **`~877`** and **`~876 tok/s`** |
+| BAR1 P2P kernel stores (`512 KiB` a pair) | **`5.7 GB/s`**. `code1` `K=7` printed `2 pairs, 5.7 to 5.7 GB/s`. The other `fnx_run` logs printed `5.7 to 5.8 GB/s`. |
+
+`1080 Ti` cards, and other GeForce cards with a `256 MiB` BAR1, need `FNX_SKIP_BAR1_CHECK=1`. `require_bar1_covers` in `src/card_check.hpp` refuses a card whose BAR1 is smaller than CUDA's device memory, and `check_cards()` in `src/model.cpp` runs that check unless the variable is set. A `256 MiB` BAR1 does not cover `11 GB`. The shipped `serve/*-2x1080ti.json` configs already set the variable. With it set, the store probe on this machine still completed at the rates above.
 
 ---
 
